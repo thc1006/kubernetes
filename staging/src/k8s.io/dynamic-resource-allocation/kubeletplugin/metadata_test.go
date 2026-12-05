@@ -18,7 +18,10 @@ package kubeletplugin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,10 +35,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/dynamic-resource-allocation/api/metadata"
 	"k8s.io/dynamic-resource-allocation/api/metadata/v1alpha1"
 	"k8s.io/dynamic-resource-allocation/devicemetadata"
 	"k8s.io/dynamic-resource-allocation/resourceclaim"
+	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 	"k8s.io/utils/ptr"
 )
 
@@ -593,6 +598,126 @@ func TestUpdateRequestMetadata(t *testing.T) {
 			dm := readMetadataFile(t, metadataPath)
 			if diff := cmp.Diff(expected, dm); diff != "" {
 				t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// preparePlugin returns a fixed result from PrepareResourceClaims.
+type preparePlugin struct {
+	stubPlugin
+	result map[types.UID]PrepareResult
+}
+
+func (p *preparePlugin) PrepareResourceClaims(ctx context.Context, claims []*resourceapi.ResourceClaim) (map[types.UID]PrepareResult, error) {
+	return maps.Clone(p.result), nil
+}
+
+func TestNodePrepareResourcesMetadataWriteError(t *testing.T) {
+	const otherClaimName = "other-claim"
+	const otherClaimUID = types.UID("5678-claim-uid")
+
+	testcases := map[string]struct {
+		// failWrite selects the files of testClaim() whose write fails.
+		failWrite func(name string) bool
+	}{
+		"metadata-file": {
+			failWrite: func(name string) bool {
+				return strings.HasSuffix(name, filepath.Join(testClaimNS+"_"+testClaimName, testRequest, "metadata.json"))
+			},
+		},
+		"cdi-spec": {
+			failWrite: func(name string) bool {
+				return strings.Contains(filepath.Base(name), "_metadata_"+string(testClaimUID)+"_")
+			},
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			claim := testClaim()
+			claim.Status.Allocation = &resourceapi.AllocationResult{}
+			otherClaim := claim.DeepCopy()
+			otherClaim.Name = otherClaimName
+			otherClaim.UID = otherClaimUID
+
+			device := Device{Requests: []string{testRequest}, PoolName: "node-1", DeviceName: "gpu-0"}
+			plugin := &preparePlugin{result: map[types.UID]PrepareResult{
+				testClaimUID:  {Devices: []Device{device}},
+				otherClaimUID: {Devices: []Device{device}},
+			}}
+
+			writeErr := errors.New("injected write error")
+			fail := true
+			ops := defaultMetadataFileOperations(MetadataFileOperations{})
+			ops.WriteFile = func(name string, data []byte, perm os.FileMode) error {
+				if fail && tc.failWrite(name) {
+					return writeErr
+				}
+				return writeFileAtomically(name, data, perm)
+			}
+			w, err := newMetadataWriter(testDriverName, t.TempDir(), t.TempDir(), []schema.GroupVersion{v1alpha1.SchemeGroupVersion}, ops)
+			if err != nil {
+				t.Fatalf("newMetadataWriter: %v", err)
+			}
+
+			d := &nodePluginImplementation{Helper: &Helper{
+				plugin:         plugin,
+				resourceClient: fake.NewClientset(claim, otherClaim).ResourceV1(),
+				metadataWriter: w,
+			}}
+			req := &drapbv1.NodePrepareResourcesRequest{Claims: []*drapbv1.Claim{
+				{Namespace: testClaimNS, Name: testClaimName, Uid: string(testClaimUID)},
+				{Namespace: testClaimNS, Name: otherClaimName, Uid: string(otherClaimUID)},
+			}}
+			metadataCDIID := func(uid types.UID) string {
+				return testDriverName + "/metadata=" + string(uid) + "_" + testRequest
+			}
+			// cdiDeviceIDs returns the CDI device IDs in the response by device name.
+			cdiDeviceIDs := func(devices []*drapbv1.Device) map[string][]string {
+				ids := map[string][]string{}
+				for _, device := range devices {
+					ids[device.GetDeviceName()] = device.GetCdiDeviceIds()
+				}
+				return ids
+			}
+			preparedDevices := func(uid types.UID) map[string][]string {
+				return map[string][]string{"gpu-0": {metadataCDIID(uid)}}
+			}
+
+			resp, err := d.NodePrepareResources(t.Context(), req)
+			if err != nil {
+				t.Fatalf("NodePrepareResources: %v", err)
+			}
+			failed := resp.Claims[string(testClaimUID)]
+			if !strings.Contains(failed.GetError(), "write device metadata") || !strings.Contains(failed.GetError(), writeErr.Error()) {
+				t.Errorf("claim with failed write: got error %q, want it to report the metadata write error %q", failed.GetError(), writeErr)
+			}
+			if len(failed.GetDevices()) != 0 {
+				t.Errorf("claim with failed write: got devices %v, want none", failed.GetDevices())
+			}
+			other := resp.Claims[string(otherClaimUID)]
+			if other.GetError() != "" {
+				t.Errorf("other claim: unexpected error %q", other.GetError())
+			}
+			if diff := cmp.Diff(preparedDevices(otherClaimUID), cdiDeviceIDs(other.GetDevices())); diff != "" {
+				t.Errorf("other claim: unexpected devices (-want +got):\n%s", diff)
+			}
+
+			// The kubelet retries. Once writing works, the claim is prepared.
+			fail = false
+			resp, err = d.NodePrepareResources(t.Context(), req)
+			if err != nil {
+				t.Fatalf("NodePrepareResources retry: %v", err)
+			}
+			for _, uid := range []types.UID{testClaimUID, otherClaimUID} {
+				result := resp.Claims[string(uid)]
+				if result.GetError() != "" {
+					t.Errorf("retry of claim %s: unexpected error %q", uid, result.GetError())
+				}
+				if diff := cmp.Diff(preparedDevices(uid), cdiDeviceIDs(result.GetDevices())); diff != "" {
+					t.Errorf("retry of claim %s: unexpected devices (-want +got):\n%s", uid, diff)
+				}
 			}
 		})
 	}
